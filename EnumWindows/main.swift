@@ -23,6 +23,10 @@ func CGSCopyManagedDisplaySpaces(_ cid: CGSConnectionID) -> CFArray
 @_silgen_name("CGSManagedDisplaySetCurrentSpace")
 func CGSManagedDisplaySetCurrentSpace(_ cid: CGSConnectionID, _ display: CFString, _ sid: CGSSpaceID) -> Void
 
+/// Raises/lowers a window by its WindowServer ID. orderMode: 1=front, 0=back, -1=hide.
+@_silgen_name("CGSOrderWindow")
+func CGSOrderWindow(_ cid: CGSConnectionID, _ wid: CGWindowID, _ orderMode: Int32, _ relativeToWindow: CGWindowID) -> CGError
+
 /// Removes browser window from the list of windows and adds tabs to the results array
 func searchBrowserTabsIfNeeded(processName: String,
                                windows: [WindowInfoDict],
@@ -84,63 +88,52 @@ func activate(arg: String) {
                   .first(where: { $0.processIdentifier == ownerPid })
         else { return }
 
-        // Get window title for AX matching (AXWindowID fails with -25205 after space switch).
-        let targetTitle = windowInfo?[kCGWindowName as String] as? String ?? ""
-
         let cid = CGSMainConnectionID()
+        let displaySpaces = CGSCopyManagedDisplaySpaces(cid) as! [[String: Any]]
 
-        // Find which space this window lives on (mask 7 = all spaces).
-        let spaceIds = CGSCopySpacesForWindows(cid, 7, [windowId] as CFArray) as! [CGSSpaceID]
-        if let targetSpaceId = spaceIds.first {
-            // Find the display UUID that owns this space.
-            var targetDisplay: CFString? = nil
-            let displaySpaces = CGSCopyManagedDisplaySpaces(cid) as! [[String: Any]]
-            outer: for screen in displaySpaces {
-                guard let spaces = screen["Spaces"] as? [[String: Any]] else { continue }
-                for space in spaces {
-                    if let sid = space["id64"] as? CGSSpaceID, sid == targetSpaceId {
-                        var display = screen["Display Identifier"] as! CFString
-                        // "Main" is a sentinel on single-display setups — map to real UUID.
-                        if (display as String) == "Main" {
-                            if let mainScreen = NSScreen.main,
-                               let screenNumber = mainScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-                               let uuidRef = CGDisplayCreateUUIDFromDisplayID(screenNumber) {
-                                display = CFUUIDCreateString(nil, uuidRef.takeRetainedValue())!
+        // Detect Stage Manager: current space is type 0 (root) with no type-1 (Mission Control) spaces.
+        // CGSManagedDisplaySetCurrentSpace has no effect in Stage Manager — skip it.
+        let isStageManager = displaySpaces.contains {
+            guard let currentSpace = $0["Current Space"] as? [String: Any],
+                  (currentSpace["type"] as? Int) == 0,
+                  let spaces = $0["Spaces"] as? [[String: Any]] else { return false }
+            return !spaces.isEmpty && spaces.allSatisfy({ ($0["type"] as? Int) != 1 })
+        }
+
+        if !isStageManager {
+            // Regular Mission Control spaces: switch to the target space first.
+            let spaceIds = CGSCopySpacesForWindows(cid, 7, [windowId] as CFArray) as! [CGSSpaceID]
+            if let targetSpaceId = spaceIds.first {
+                var targetDisplay: CFString? = nil
+                outer: for screen in displaySpaces {
+                    guard let spaces = screen["Spaces"] as? [[String: Any]] else { continue }
+                    for space in spaces {
+                        if let sid = space["id64"] as? CGSSpaceID, sid == targetSpaceId {
+                            var display = screen["Display Identifier"] as! CFString
+                            // "Main" is a sentinel on single-display setups — map to real UUID.
+                            if (display as String) == "Main" {
+                                if let mainScreen = NSScreen.main,
+                                   let screenNumber = mainScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                                   let uuidRef = CGDisplayCreateUUIDFromDisplayID(screenNumber) {
+                                    display = CFUUIDCreateString(nil, uuidRef.takeRetainedValue())!
+                                }
                             }
+                            targetDisplay = display
+                            break outer
                         }
-                        targetDisplay = display
-                        break outer
                     }
                 }
-            }
-
-            // Switch to the target space (no slide animation, but space does change).
-            if let display = targetDisplay {
-                CGSManagedDisplaySetCurrentSpace(cid, display, targetSpaceId)
-                // Wait for the space context to propagate before AX queries.
-                Thread.sleep(forTimeInterval: 0.5)
-            }
-        }
-
-        // Activate the app, then AXRaise the specific window.
-        app.activate(options: [.activateIgnoringOtherApps])
-        Thread.sleep(forTimeInterval: 0.3)
-
-        let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        var windowsRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-           let windows = windowsRef as? [AXUIElement] {
-            for window in windows {
-                // Match by title instead of AXWindowID (which fails with -25205 after space switch).
-                var titleRef: CFTypeRef?
-                if AXUIElementCopyAttributeValue(window, kAXTitleAttribute as CFString, &titleRef) == .success,
-                   let axTitle = titleRef as? String,
-                   axTitle == targetTitle, !targetTitle.isEmpty {
-                    AXUIElementPerformAction(window, kAXRaiseAction as CFString)
-                    break
+                if let display = targetDisplay {
+                    CGSManagedDisplaySetCurrentSpace(cid, display, targetSpaceId)
+                    Thread.sleep(forTimeInterval: 0.5)
                 }
             }
         }
+
+        // Raise the window at the WindowServer layer, then activate the app.
+        CGSOrderWindow(cid, windowId, 1, 0)
+        Thread.sleep(forTimeInterval: 0.2)
+        app.activate(options: [.activateIgnoringOtherApps])
         return
     }
 
